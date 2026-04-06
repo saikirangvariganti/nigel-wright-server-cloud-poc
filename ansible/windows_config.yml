@@ -1,0 +1,252 @@
+---
+# nigel-wright-server-cloud-poc — windows_config.yml
+# Windows Server configuration: IIS, AD domain join, Windows Update via Ansible
+#
+# Prerequisites:
+#   pip install ansible
+#   ansible-galaxy collection install community.windows ansible.windows
+#
+# Usage:
+#   ansible-playbook windows_config.yml -i inventory/windows.yml \
+#     --extra-vars "domain_name=corp.local domain_password=SecurePass123!"
+#   ansible-playbook windows_config.yml --tags iis
+#   ansible-playbook windows_config.yml --tags windows_update
+#   ansible-playbook windows_config.yml --check --diff
+
+- name: Windows Server Baseline Configuration
+  hosts: windows_servers
+  gather_facts: true
+  vars:
+    domain_name: "corp.local"
+    domain_admin: "Administrator"
+    domain_password: "{{ lookup('env', 'DOMAIN_PASSWORD') }}"
+    iis_site_name: "DefaultWebSite"
+    iis_site_port: 80
+    iis_https_port: 443
+    windows_update_categories:
+      - SecurityUpdates
+      - CriticalUpdates
+    ntp_server: "time.windows.com"
+
+  pre_tasks:
+    - name: Gather Windows facts
+      ansible.builtin.setup:
+        gather_subset:
+          - hardware
+          - network
+
+    - name: Display target server information
+      ansible.builtin.debug:
+        msg: |
+          Configuring Windows Server: {{ inventory_hostname }}
+          OS: {{ ansible_os_name | default('Windows') }}
+          IP: {{ ansible_ip_addresses | default(['N/A']) | first }}
+
+  tasks:
+    ###########################################################################
+    # Security Baseline
+    ###########################################################################
+
+    - name: Disable SMBv1 (security hardening)
+      ansible.windows.win_powershell:
+        script: |
+          Set-SmbServerConfiguration -EnableSMB1Protocol $false -Force
+          $result = Get-SmbServerConfiguration | Select-Object -ExpandProperty EnableSMB1Protocol
+          Write-Output "SMBv1 enabled: $result"
+      register: smb_result
+      tags: [security, baseline]
+
+    - name: Enable TLS 1.2 and disable TLS 1.0/1.1
+      ansible.windows.win_regedit:
+        path: "{{ item.path }}"
+        name: "{{ item.name }}"
+        data: "{{ item.data }}"
+        type: dword
+      loop:
+        - { path: 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2\Server', name: 'Enabled', data: 1 }
+        - { path: 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2\Server', name: 'DisabledByDefault', data: 0 }
+        - { path: 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.0\Server', name: 'Enabled', data: 0 }
+        - { path: 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.0\Server', name: 'DisabledByDefault', data: 1 }
+        - { path: 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.1\Server', name: 'Enabled', data: 0 }
+        - { path: 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.1\Server', name: 'DisabledByDefault', data: 1 }
+      tags: [security, tls]
+
+    - name: Set screen lock policy (Group Policy — ADMX)
+      ansible.windows.win_regedit:
+        path: HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System
+        name: InactivityTimeoutSecs
+        data: 900
+        type: dword
+      tags: [security, gpo]
+
+    - name: Configure Windows Firewall — enable all profiles
+      ansible.windows.win_powershell:
+        script: |
+          Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True
+      tags: [security, firewall]
+
+    - name: Configure NTP server
+      ansible.windows.win_command: >
+        w32tm /config /manualpeerlist:"{{ ntp_server }}" /syncfromflags:manual /reliable:YES /update
+      tags: [baseline, ntp]
+
+    ###########################################################################
+    # IIS Installation and Configuration
+    ###########################################################################
+
+    - name: Install IIS Web Server role
+      ansible.windows.win_feature:
+        name:
+          - Web-Server
+          - Web-Common-Http
+          - Web-Default-Doc
+          - Web-Dir-Browsing
+          - Web-Http-Errors
+          - Web-Static-Content
+          - Web-Http-Logging
+          - Web-Request-Monitor
+          - Web-Filtering
+          - Web-Mgmt-Tools
+          - Web-Mgmt-Console
+        state: present
+        include_management_tools: true
+      notify: Restart IIS
+      tags: [iis]
+
+    - name: Install ASP.NET 4.x support
+      ansible.windows.win_feature:
+        name:
+          - Web-Asp-Net45
+          - Web-Net-Ext45
+        state: present
+      tags: [iis]
+
+    - name: Ensure IIS service is running
+      ansible.windows.win_service:
+        name: W3SVC
+        state: started
+        start_mode: auto
+      tags: [iis]
+
+    - name: Create IIS application directory
+      ansible.windows.win_file:
+        path: C:\inetpub\wwwroot\app
+        state: directory
+      tags: [iis]
+
+    - name: Deploy sample index page
+      ansible.windows.win_copy:
+        content: |
+          <!DOCTYPE html>
+          <html><head><title>Infrastructure POC</title></head>
+          <body>
+            <h1>Nigel Wright Server Cloud POC</h1>
+            <p>Deployed via Ansible on {{ inventory_hostname }}</p>
+            <p>Server: {{ ansible_hostname | default(inventory_hostname) }}</p>
+          </body></html>
+        dest: C:\inetpub\wwwroot\index.html
+      tags: [iis]
+
+    - name: Configure IIS HTTPS binding (self-signed cert for POC)
+      ansible.windows.win_powershell:
+        script: |
+          # Create self-signed certificate
+          $cert = New-SelfSignedCertificate -DnsName "{{ inventory_hostname }}" `
+            -CertStoreLocation "cert:\LocalMachine\My" `
+            -KeyAlgorithm RSA -KeyLength 2048
+          # Bind to HTTPS on port 443
+          $binding = New-WebBinding -Name "Default Web Site" `
+            -Protocol https -Port 443 -IPAddress "*"
+          $binding = Get-WebBinding -Name "Default Web Site" -Protocol https
+          $binding.AddSslCertificate($cert.Thumbprint, "My")
+          Write-Output "HTTPS binding configured with thumbprint: $($cert.Thumbprint)"
+      tags: [iis, https]
+
+    ###########################################################################
+    # Active Directory Domain Join
+    ###########################################################################
+
+    - name: Check current domain membership
+      ansible.windows.win_powershell:
+        script: |
+          $domain = (Get-WmiObject -Class Win32_ComputerSystem).Domain
+          Write-Output $domain
+      register: current_domain
+      tags: [ad_join]
+
+    - name: Join Active Directory domain
+      microsoft.ad.membership:
+        dns_domain_name: "{{ domain_name }}"
+        hostname: "{{ inventory_hostname }}"
+        domain_admin_user: "{{ domain_admin }}@{{ domain_name }}"
+        domain_admin_password: "{{ domain_password }}"
+        state: domain
+        reboot: false
+      when: domain_name not in current_domain.output | default('')
+      register: domain_join_result
+      tags: [ad_join]
+
+    - name: Reboot after domain join
+      ansible.windows.win_reboot:
+        reboot_timeout: 300
+        post_reboot_delay: 30
+      when: domain_join_result.changed | default(false)
+      tags: [ad_join]
+
+    - name: Install RSAT-AD-PowerShell tools
+      ansible.windows.win_feature:
+        name: RSAT-AD-PowerShell
+        state: present
+      tags: [ad_join]
+
+    ###########################################################################
+    # Windows Update
+    ###########################################################################
+
+    - name: Install security and critical updates
+      ansible.windows.win_updates:
+        category_names: "{{ windows_update_categories }}"
+        state: installed
+        reboot: false
+      register: update_result
+      tags: [windows_update]
+
+    - name: Display update summary
+      ansible.builtin.debug:
+        msg: |
+          Windows Update complete on {{ inventory_hostname }}
+          Updates installed: {{ update_result.installed_update_count | default(0) }}
+          Reboot required: {{ update_result.reboot_required | default(false) }}
+      tags: [windows_update]
+
+    - name: Reboot if required after updates
+      ansible.windows.win_reboot:
+        reboot_timeout: 600
+        post_reboot_delay: 60
+      when: update_result.reboot_required | default(false)
+      tags: [windows_update]
+
+    ###########################################################################
+    # Monitoring — Install Prometheus Node Exporter
+    ###########################################################################
+
+    - name: Create monitoring directory
+      ansible.windows.win_file:
+        path: C:\monitoring\node_exporter
+        state: directory
+      tags: [monitoring]
+
+    - name: Deploy node exporter configuration
+      ansible.windows.win_copy:
+        content: |
+          # Windows Node Exporter configuration
+          # Managed by Ansible
+          collectors.enabled: cpu,cs,logical_disk,net,os,service,system
+        dest: C:\monitoring\node_exporter\config.yml
+      tags: [monitoring]
+
+  handlers:
+    - name: Restart IIS
+      ansible.windows.win_service:
+        name: W3SVC
+        state: restarted

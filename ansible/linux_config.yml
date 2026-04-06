@@ -1,0 +1,306 @@
+---
+# nigel-wright-server-cloud-poc — linux_config.yml
+# Baseline Linux configuration and AD domain join for Ubuntu/RHEL
+#
+# Usage:
+#   ansible-playbook linux_config.yml -i inventory/linux.yml
+#   ansible-playbook linux_config.yml --tags hardening
+#   ansible-playbook linux_config.yml --tags ad_join
+
+- name: Linux Server Baseline Configuration
+  hosts: linux_servers
+  become: true
+  gather_facts: true
+  vars:
+    domain_name: "corp.local"
+    domain_admin: "administrator"
+    domain_password: "{{ lookup('env', 'DOMAIN_PASSWORD') }}"
+    ntp_servers:
+      - "0.uk.pool.ntp.org"
+      - "1.uk.pool.ntp.org"
+
+  pre_tasks:
+    - name: Gather system facts
+      ansible.builtin.setup:
+        gather_subset: [distribution, network, hardware]
+
+    - name: Display target information
+      ansible.builtin.debug:
+        msg: |
+          Configuring: {{ inventory_hostname }}
+          OS: {{ ansible_distribution }} {{ ansible_distribution_version }}
+          IP: {{ ansible_default_ipv4.address | default('N/A') }}
+
+  tasks:
+    ###########################################################################
+    # Package Management
+    ###########################################################################
+
+    - name: Update all packages (RHEL)
+      ansible.builtin.yum:
+        name: "*"
+        state: latest
+        update_cache: true
+      when: ansible_os_family == "RedHat"
+      tags: [packages, updates]
+
+    - name: Update all packages (Ubuntu)
+      ansible.builtin.apt:
+        upgrade: dist
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+      tags: [packages, updates]
+
+    - name: Install baseline packages (RHEL)
+      ansible.builtin.yum:
+        name:
+          - curl
+          - wget
+          - git
+          - vim
+          - htop
+          - net-tools
+          - bind-utils
+          - lsof
+          - tcpdump
+          - python3
+          - python3-pip
+          - realmd
+          - sssd
+          - sssd-tools
+          - adcli
+          - oddjob
+          - oddjob-mkhomedir
+          - samba-common-tools
+        state: present
+      when: ansible_os_family == "RedHat"
+      tags: [packages]
+
+    - name: Install baseline packages (Ubuntu)
+      ansible.builtin.apt:
+        name:
+          - curl
+          - wget
+          - git
+          - vim
+          - htop
+          - net-tools
+          - dnsutils
+          - lsof
+          - tcpdump
+          - python3
+          - python3-pip
+          - realmd
+          - sssd
+          - sssd-tools
+          - adcli
+          - libnss-sss
+          - libpam-sss
+          - packagekit
+          - samba-common-bin
+          - oddjob
+          - oddjob-mkhomedir
+        state: present
+        update_cache: true
+      when: ansible_os_family == "Debian"
+      tags: [packages]
+
+    ###########################################################################
+    # SSH Hardening
+    ###########################################################################
+
+    - name: Configure SSH — disable root login
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^#?PermitRootLogin'
+        line: 'PermitRootLogin no'
+      notify: Restart sshd
+      tags: [hardening, ssh]
+
+    - name: Configure SSH — key-only authentication
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^#?PasswordAuthentication'
+        line: 'PasswordAuthentication no'
+      notify: Restart sshd
+      tags: [hardening, ssh]
+
+    - name: Configure SSH — set MaxAuthTries
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^#?MaxAuthTries'
+        line: 'MaxAuthTries 3'
+      notify: Restart sshd
+      tags: [hardening, ssh]
+
+    - name: Configure SSH — client alive interval
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^#?ClientAliveInterval'
+        line: 'ClientAliveInterval 300'
+      notify: Restart sshd
+      tags: [hardening, ssh]
+
+    ###########################################################################
+    # Firewall
+    ###########################################################################
+
+    - name: Install and enable firewalld (RHEL)
+      ansible.builtin.yum:
+        name: firewalld
+        state: present
+      when: ansible_os_family == "RedHat"
+      tags: [hardening, firewall]
+
+    - name: Start firewalld (RHEL)
+      ansible.builtin.systemd:
+        name: firewalld
+        state: started
+        enabled: true
+      when: ansible_os_family == "RedHat"
+      tags: [hardening, firewall]
+
+    - name: Allow SSH through firewalld
+      ansible.posix.firewalld:
+        service: ssh
+        permanent: true
+        state: enabled
+        immediate: true
+      when: ansible_os_family == "RedHat"
+      tags: [hardening, firewall]
+
+    - name: Enable ufw and allow SSH (Ubuntu)
+      community.general.ufw:
+        rule: allow
+        port: "22"
+        proto: tcp
+      when: ansible_os_family == "Debian"
+      tags: [hardening, firewall]
+
+    - name: Enable ufw default deny (Ubuntu)
+      community.general.ufw:
+        state: enabled
+        policy: deny
+        direction: incoming
+      when: ansible_os_family == "Debian"
+      tags: [hardening, firewall]
+
+    ###########################################################################
+    # NTP
+    ###########################################################################
+
+    - name: Configure NTP servers
+      ansible.builtin.template:
+        content: |
+          # Managed by Ansible
+          {% for server in ntp_servers %}
+          server {{ server }} iburst
+          {% endfor %}
+          driftfile /var/lib/chrony/drift
+          makestep 1.0 3
+          rtcsync
+        dest: /etc/chrony.conf
+        owner: root
+        group: root
+        mode: '0644'
+      notify: Restart chronyd
+      tags: [baseline, ntp]
+
+    - name: Ensure chrony is running
+      ansible.builtin.service:
+        name: "{{ 'chronyd' if ansible_os_family == 'RedHat' else 'chrony' }}"
+        state: started
+        enabled: true
+      tags: [baseline, ntp]
+
+    ###########################################################################
+    # Active Directory Domain Join
+    ###########################################################################
+
+    - name: Configure realm discovery
+      ansible.builtin.command: "realm discover {{ domain_name }}"
+      register: realm_discover
+      changed_when: false
+      ignore_errors: true
+      tags: [ad_join]
+
+    - name: Join Active Directory domain (if not already joined)
+      ansible.builtin.command: >
+        realm join --user={{ domain_admin }} {{ domain_name }}
+      args:
+        stdin: "{{ domain_password }}"
+      register: realm_join
+      changed_when: realm_join.rc == 0
+      failed_when: realm_join.rc != 0 and 'already joined' not in realm_join.stderr
+      tags: [ad_join]
+
+    - name: Configure SSSD for AD authentication
+      ansible.builtin.copy:
+        content: |
+          [sssd]
+          domains = {{ domain_name }}
+          config_file_version = 2
+          services = nss, pam
+
+          [domain/{{ domain_name }}]
+          ad_domain = {{ domain_name }}
+          krb5_realm = {{ domain_name | upper }}
+          realmd_tags = manages-system joined-with-adcli
+          cache_credentials = True
+          id_provider = ad
+          krb5_store_password_if_offline = True
+          default_shell = /bin/bash
+          ldap_id_mapping = True
+          use_fully_qualified_names = False
+          fallback_homedir = /home/%u@%d
+          access_provider = ad
+          ad_gpo_access_control = permissive
+        dest: /etc/sssd/sssd.conf
+        owner: root
+        group: root
+        mode: '0600'
+      notify: Restart sssd
+      tags: [ad_join]
+
+    - name: Enable automatic home directory creation
+      ansible.builtin.command: authselect select sssd with-mkhomedir --force
+      changed_when: true
+      tags: [ad_join]
+
+    ###########################################################################
+    # Monitoring — Node Exporter
+    ###########################################################################
+
+    - name: Create monitoring user
+      ansible.builtin.user:
+        name: node_exporter
+        shell: /sbin/nologin
+        system: true
+        create_home: false
+      tags: [monitoring]
+
+    - name: Create monitoring directory
+      ansible.builtin.file:
+        path: /opt/monitoring
+        state: directory
+        owner: node_exporter
+        group: node_exporter
+        mode: '0755'
+      tags: [monitoring]
+
+  handlers:
+    - name: Restart sshd
+      ansible.builtin.service:
+        name: sshd
+        state: restarted
+
+    - name: Restart chronyd
+      ansible.builtin.service:
+        name: "{{ 'chronyd' if ansible_os_family == 'RedHat' else 'chrony' }}"
+        state: restarted
+
+    - name: Restart sssd
+      ansible.builtin.service:
+        name: sssd
+        state: restarted

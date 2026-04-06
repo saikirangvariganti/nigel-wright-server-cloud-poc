@@ -1,0 +1,43 @@
+# Terraform
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.backup
+*.tfvars
+!example.tfvars
+terraform.tfplan
+crash.log
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+*.log
+venv/
+.venv/
+
+# Ansible
+*.retry
+.vault_pass
+
+# Secrets
+*.pem
+*.key
+id_rsa
+id_rsa.pub
+.env
+.env.*
+secrets.yml
+
+# Reports
+report*.json
+cost-report*.json
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
